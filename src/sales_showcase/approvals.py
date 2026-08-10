@@ -1,0 +1,132 @@
+"""Human-in-the-loop approval queue, and the executor that honours it.
+
+This is the other half of :mod:`sales_showcase.grants`. The gate refuses anything
+without a grant; this is the only thing that hands one out, and it does so only
+for an approval a human has actually approved.
+
+The flow is deliberately boring:
+
+1. The agent decides a price should change and calls :meth:`ApprovalQueue.submit`.
+   Nothing has happened yet — a row exists saying it *wants* to.
+2. A human reviews the queue and calls :meth:`approve` or :meth:`reject`.
+3. :meth:`execute` re-checks the status, opens a grant scoped to that one
+   approval, and runs the action. The adapter's own
+   :func:`~sales_showcase.grants.assert_execution_grant` then finds a grant and
+   lets the write through.
+
+Every state change is refused rather than assumed: executing something still
+pending raises, executing something rejected raises, and executing the same
+approval twice raises — an approval is authority to act *once*.
+
+In production this queue is a database table with an audit trail, reviewed from a
+terminal dashboard. The mechanism is the one shown here.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from enum import Enum
+from typing import Any
+
+from .grants import execution_grant
+
+
+class ApprovalStatus(str, Enum):
+    PENDING = "pending"
+    APPROVED = "approved"
+    REJECTED = "rejected"
+    EXECUTED = "executed"
+
+
+class ApprovalError(RuntimeError):
+    """Raised when an approval is missing, or not in a state that permits acting."""
+
+
+@dataclass
+class Approval:
+    """A proposed irreversible action, awaiting a human decision."""
+
+    id: int
+    action: str
+    sku: str
+    marketplace: str
+    detail: str
+    status: ApprovalStatus = ApprovalStatus.PENDING
+
+    def describe(self) -> str:
+        return f"#{self.id} {self.action} {self.sku} @ {self.marketplace} — {self.detail}"
+
+
+@dataclass
+class ApprovalQueue:
+    """An in-memory approval queue. Production persists the same shape in SQL."""
+
+    _rows: dict[int, Approval] = field(default_factory=dict)
+    _next_id: int = 1
+
+    # ------------------------------------------------------------------ propose
+
+    def submit(self, action: str, sku: str, marketplace: str, detail: str) -> Approval:
+        """Record that the agent wants to perform ``action``. Grants nothing."""
+        approval = Approval(
+            id=self._next_id,
+            action=action,
+            sku=sku,
+            marketplace=marketplace,
+            detail=detail,
+        )
+        self._rows[approval.id] = approval
+        self._next_id += 1
+        return approval
+
+    # ------------------------------------------------------------------- review
+
+    def get(self, approval_id: int) -> Approval:
+        try:
+            return self._rows[approval_id]
+        except KeyError:
+            raise ApprovalError(f"no approval #{approval_id}") from None
+
+    def pending(self) -> list[Approval]:
+        return [r for r in self._rows.values() if r.status is ApprovalStatus.PENDING]
+
+    def approve(self, approval_id: int) -> Approval:
+        approval = self.get(approval_id)
+        if approval.status is not ApprovalStatus.PENDING:
+            raise ApprovalError(
+                f"approval #{approval_id} is {approval.status.value}, not pending"
+            )
+        approval.status = ApprovalStatus.APPROVED
+        return approval
+
+    def reject(self, approval_id: int) -> Approval:
+        approval = self.get(approval_id)
+        if approval.status is not ApprovalStatus.PENDING:
+            raise ApprovalError(
+                f"approval #{approval_id} is {approval.status.value}, not pending"
+            )
+        approval.status = ApprovalStatus.REJECTED
+        return approval
+
+    # ------------------------------------------------------------------ execute
+
+    def execute(self, approval_id: int, action_fn: Callable[[], Any]) -> Any:
+        """Run ``action_fn`` under a grant scoped to this approval.
+
+        Refuses anything not sitting in APPROVED — pending, rejected, and
+        already-executed all raise. The grant covers exactly this approval's
+        action name and is released when the block exits, including on failure.
+        """
+        approval = self.get(approval_id)
+        if approval.status is not ApprovalStatus.APPROVED:
+            raise ApprovalError(
+                f"approval #{approval_id} is {approval.status.value}; "
+                "only an approved approval may be executed"
+            )
+        with execution_grant(approval.action, approval.id):
+            result = action_fn()
+        # Marked only after the action returned. A failed execution leaves the
+        # approval APPROVED so a human can decide whether to retry it.
+        approval.status = ApprovalStatus.EXECUTED
+        return result
