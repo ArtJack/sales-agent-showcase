@@ -148,14 +148,20 @@ the only integration named here — it has a public API; the rest stay unnamed a
 with every endpoint and credential. Scale and shape:
 
 - **115k lines of Python, 1,519 automated tests across 153 files.**
-- Deployed to a self-hosted Linux box as **five systemd services**, with
-  backup-before-migrate, staged restarts, and single-head migration checks on an
-  Alembic-migrated SQLite database.
-- **A terminal dashboard is the machine's primary display** — a tmux-held Textual
-  TUI rendered straight onto the Linux virtual console. No desktop, no browser.
-  Nine keyboard-driven tabs (overview, inventory, metrics, approvals, actions,
-  audit, reports, signals, hot items); the approvals tab is where a human releases
-  queued work. `dry_run` is the default path across 248 call sites.
+- **The runtime lives on an Oracle Cloud VM** as three long-running systemd
+  services — the scheduler, a read-only web ops console, and a Telegram channel
+  for approvals — plus timer units for integrity-checked backups, database
+  maintenance, a heartbeat that alerts if the scheduler stalls, and a drift check
+  that alerts if the box diverges from `origin/main`. It pulls through a
+  **read-only deploy key**, so production can fetch but never push. Migrations
+  run backup-before-migrate with staged restarts and a single-head check against
+  an Alembic-migrated SQLite database.
+- **The operator console is a separate machine.** A tmux-held Textual TUI is that
+  box's primary display, rendered by kmscon straight onto the Linux virtual
+  console — no desktop, no browser. Nine keyboard-driven tabs (overview,
+  inventory, metrics, approvals, actions, audit, reports, signals, hot items);
+  the approvals tab is where a human releases queued work. `dry_run` is the
+  default path across 248 call sites.
 - **Measurement beats the model.** The fee model assumed eBay took 13.25%. Pulling
   a real payout showed **25.4% all-in** — Promoted Listings ad fees were not
   modelled at all, making every margin gate ~11 points optimistic; an item the
