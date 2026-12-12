@@ -21,6 +21,11 @@ def _client() -> FakeMarketplaceClient:
     return FakeMarketplaceClient("marketplace-alpha", prices={"SKU-1": 120.0})
 
 
+def _terms(sku: str, new_price_cents: int) -> dict[str, object]:
+    """What an approval to reprice ``sku`` on marketplace-alpha authorizes."""
+    return {"sku": sku, "marketplace": "marketplace-alpha", "new_price_cents": new_price_cents}
+
+
 # --------------------------------------------------------------- the gate itself
 
 
@@ -49,7 +54,7 @@ def test_grant_for_a_different_action_does_not_authorize_this_one():
 
 def test_grant_is_released_after_the_block():
     client = _client()
-    with execution_grant("change_price", 1):
+    with execution_grant("change_price", 1, _terms("SKU-1", 9900)):
         client.change_price("SKU-1", 99.0)
     assert current_grant() is None
     with pytest.raises(ExecutionGrantError):
@@ -81,7 +86,10 @@ def test_assert_returns_the_approving_approval_id():
 def test_approved_approval_lets_the_action_through():
     client = _client()
     queue = ApprovalQueue()
-    approval = queue.submit("change_price", "SKU-1", client.name, "120.00 -> 99.00")
+    approval = queue.submit(
+        "change_price", "SKU-1", client.name, "120.00 -> 99.00",
+        values={"new_price_cents": 9900},
+    )
     queue.approve(approval.id)
 
     change = queue.execute(approval.id, lambda: client.change_price("SKU-1", 99.0))
@@ -116,7 +124,10 @@ def test_rejected_approval_cannot_be_executed():
 def test_an_approval_authorizes_exactly_one_execution():
     client = _client()
     queue = ApprovalQueue()
-    approval = queue.submit("change_price", "SKU-1", client.name, "120.00 -> 99.00")
+    approval = queue.submit(
+        "change_price", "SKU-1", client.name, "120.00 -> 99.00",
+        values={"new_price_cents": 9900},
+    )
     queue.approve(approval.id)
     queue.execute(approval.id, lambda: client.change_price("SKU-1", 99.0))
 

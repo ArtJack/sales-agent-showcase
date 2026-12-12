@@ -6,17 +6,21 @@ for an approval a human has actually approved.
 
 The flow is deliberately boring:
 
-1. The agent decides a price should change and calls :meth:`ApprovalQueue.submit`.
-   Nothing has happened yet — a row exists saying it *wants* to.
+1. The agent decides a price should change and calls :meth:`ApprovalQueue.submit`
+   with the exact values it wants to write. Nothing has happened yet — a row
+   exists saying it *wants* to.
 2. A human reviews the queue and calls :meth:`approve` or :meth:`reject`.
 3. :meth:`execute` re-checks the status, opens a grant scoped to that one
-   approval, and runs the action. The adapter's own
-   :func:`~sales_showcase.grants.assert_execution_grant` then finds a grant and
-   lets the write through.
+   approval and its terms (the listing, the marketplace and the approved values),
+   and runs the action. The adapter's own
+   :func:`~sales_showcase.grants.assert_execution_grant` then finds a grant whose
+   terms match the write it is about to make, and lets it through.
 
 Every state change is refused rather than assumed: executing something still
 pending raises, executing something rejected raises, and executing the same
-approval twice raises — an approval is authority to act *once*.
+approval twice raises — an approval is authority to act *once*, and only on the
+values a human saw. A different value is a different proposal and needs its own
+approval.
 
 In production this queue is a database table with an audit trail, reviewed from a
 terminal dashboard. The mechanism is the one shown here.
@@ -24,12 +28,16 @@ terminal dashboard. The mechanism is the one shown here.
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
+from types import MappingProxyType
 from typing import Any
 
 from .grants import execution_grant
+
+#: Terms every approval carries itself; its ``values`` cannot restate them.
+LISTING_TERMS = frozenset({"sku", "marketplace"})
 
 
 class ApprovalStatus(str, Enum):
@@ -45,14 +53,25 @@ class ApprovalError(RuntimeError):
 
 @dataclass
 class Approval:
-    """A proposed irreversible action, awaiting a human decision."""
+    """A proposed irreversible action, awaiting a human decision.
+
+    ``values`` are the exact values the action will write — for a price change,
+    ``{"new_price_cents": 5780}``. They are what the human approves, and they are a
+    read-only snapshot taken at submission: editing the agent's proposal afterwards
+    changes nothing here.
+    """
 
     id: int
     action: str
     sku: str
     marketplace: str
     detail: str
+    values: Mapping[str, object] = field(default_factory=lambda: MappingProxyType({}))
     status: ApprovalStatus = ApprovalStatus.PENDING
+
+    def terms(self) -> Mapping[str, object]:
+        """What this approval authorizes: its listing, its marketplace and its values."""
+        return MappingProxyType({"sku": self.sku, "marketplace": self.marketplace, **self.values})
 
     def describe(self) -> str:
         return f"#{self.id} {self.action} {self.sku} @ {self.marketplace} — {self.detail}"
@@ -67,14 +86,30 @@ class ApprovalQueue:
 
     # ------------------------------------------------------------------ propose
 
-    def submit(self, action: str, sku: str, marketplace: str, detail: str) -> Approval:
-        """Record that the agent wants to perform ``action``. Grants nothing."""
+    def submit(
+        self,
+        action: str,
+        sku: str,
+        marketplace: str,
+        detail: str,
+        *,
+        values: Mapping[str, object] | None = None,
+    ) -> Approval:
+        """Record that the agent wants to perform ``action`` with ``values``. Grants nothing."""
+        snapshot = dict(values or {})
+        restated = sorted(LISTING_TERMS & snapshot.keys())
+        if restated:
+            raise ApprovalError(
+                f"values cannot restate the listing ({', '.join(restated)}); "
+                "it is the approval's own sku and marketplace"
+            )
         approval = Approval(
             id=self._next_id,
             action=action,
             sku=sku,
             marketplace=marketplace,
             detail=detail,
+            values=MappingProxyType(snapshot),
         )
         self._rows[approval.id] = approval
         self._next_id += 1
@@ -116,7 +151,8 @@ class ApprovalQueue:
 
         Refuses anything not sitting in APPROVED — pending, rejected, and
         already-executed all raise. The grant covers exactly this approval's
-        action name and is released when the block exits, including on failure.
+        action name and terms, and is released when the block exits, including on
+        failure.
         """
         approval = self.get(approval_id)
         if approval.status is not ApprovalStatus.APPROVED:
@@ -124,9 +160,11 @@ class ApprovalQueue:
                 f"approval #{approval_id} is {approval.status.value}; "
                 "only an approved approval may be executed"
             )
-        with execution_grant(approval.action, approval.id):
+        with execution_grant(approval.action, approval.id, approval.terms()):
             result = action_fn()
         # Marked only after the action returned. A failed execution leaves the
-        # approval APPROVED so a human can decide whether to retry it.
+        # approval APPROVED so a human can decide whether to retry it — on the
+        # same terms: a retry that would write a different value is refused by
+        # the adapter and needs an approval of its own.
         approval.status = ApprovalStatus.EXECUTED
         return result

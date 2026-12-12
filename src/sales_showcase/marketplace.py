@@ -13,8 +13,9 @@ partial-failure reporting).
 Note the asymmetry between the two adapter methods, which is the whole point of
 :mod:`sales_showcase.grants`: `publish` creates something new and is safe to retry,
 so the orchestrator calls it freely. `change_price` mutates a listing a buyer may
-already be looking at, so it opens by asserting an execution grant and refuses to
-run without one — regardless of who called it.
+already be looking at, so it opens by asserting an execution grant for the listing
+and the price it is about to write, and refuses to run without one — regardless of
+who called it.
 """
 
 from __future__ import annotations
@@ -33,6 +34,11 @@ class TransientError(Exception):
 
 class PermanentError(Exception):
     """A non-retriable failure (validation/policy rejection)."""
+
+
+def to_cents(usd: float) -> int:
+    """A dollar amount in whole cents, so an approved price is compared exactly."""
+    return round(usd * 100)
 
 
 @dataclass(frozen=True)
@@ -61,9 +67,10 @@ class MarketplaceClient(Protocol):
     def change_price(self, sku: str, new_price_usd: float) -> PriceChange:
         """Change the price of a live listing. Gated — see `grants`.
 
-        Implementations must call `assert_execution_grant("change_price")` before
-        mutating anything, so the refusal lives in the adapter rather than in
-        whoever happened to call it.
+        Implementations must call `assert_execution_grant("change_price", ...)`
+        with the sku, the marketplace and the price in cents they are about to
+        write, before mutating anything, so the refusal lives in the adapter rather
+        than in whoever happened to call it.
         """
         ...
 
@@ -106,9 +113,16 @@ class FakeMarketplaceClient:
 
         The first line is the gate. Called from anywhere without an approved
         approval open — a stray script, a retry loop, an agent that reasoned its
-        way here — this raises before `self.prices` is touched.
+        way here — this raises before `self.prices` is touched. So does a call
+        under an approval for another listing, another marketplace or another
+        price.
         """
-        approval_id = assert_execution_grant("change_price")
+        approval_id = assert_execution_grant(
+            "change_price",
+            sku=sku,
+            marketplace=self.name,
+            new_price_cents=to_cents(new_price_usd),
+        )
         change = PriceChange(
             sku=sku,
             marketplace=self.name,
