@@ -5,7 +5,8 @@
 No install needed (pure stdlib). It loads fake inventory, spins up three fake
 marketplace adapters — one configured to fail transiently (to show retries) and
 one to reject an item permanently (to show partial-failure handling) — then runs
-the orchestrator twice to show idempotent re-posting.
+the orchestrator twice to show idempotent re-posting. A third pass shows the human
+approval gate on a price change, including a retry whose price moved.
 """
 
 from __future__ import annotations
@@ -17,10 +18,14 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent / "src"))
 
 from sales_showcase.approvals import ApprovalError, ApprovalQueue  # noqa: E402
-from sales_showcase.grants import ExecutionGrantError  # noqa: E402
+from sales_showcase.grants import ExecutionGrantError, GrantTermsError  # noqa: E402
 from sales_showcase.ledger import Ledger  # noqa: E402
 from sales_showcase.listing import ListingPolicy  # noqa: E402
-from sales_showcase.marketplace import FakeMarketplaceClient  # noqa: E402
+from sales_showcase.marketplace import (  # noqa: E402
+    FakeMarketplaceClient,
+    TransientError,
+    to_cents,
+)
 from sales_showcase.models import Condition, InventoryItem  # noqa: E402
 from sales_showcase.orchestrator import CrossPostReport, cross_post  # noqa: E402
 
@@ -96,6 +101,15 @@ def run_pass(label: str, items: list[InventoryItem], clients, ledger: Ledger) ->
         _print_report(item, report)
 
 
+def _usd(cents: object) -> str:
+    return f"${cents / 100:.2f}" if isinstance(cents, int) else str(cents)
+
+
+def _times_out(marketplace: str, sku: str) -> None:
+    """Stands in for the marketplace timing out mid-request."""
+    raise TransientError(f"{marketplace}: timed out changing the price of {sku}")
+
+
 def run_guardrail_pass(items: list[InventoryItem]) -> None:
     """Show the human-in-the-loop gate refusing, then allowing, a price change."""
     print(f"\n{'=' * 70}\nPASS 3 — irreversible action, human-gated\n{'=' * 70}")
@@ -113,24 +127,45 @@ def run_guardrail_pass(items: list[InventoryItem]) -> None:
         print(f"    ✗ refused: {exc}")
     print(f"    price unchanged: ${client.prices[item.sku]:.2f}")
 
-    # 2. So it proposes instead. Still nothing happens.
+    # 2. So it proposes instead, naming the exact price. Still nothing happens.
     approval = queue.submit(
         "change_price", item.sku, client.name,
         f"${item.price_usd:.2f} -> ${new_price:.2f} (15% markdown, 60 days unsold)",
+        values={"new_price_cents": to_cents(new_price)},
     )
     print(f"\n  agent → submits for review: {approval.describe()}")
     print(f"    pending: {len(queue.pending())} · price still ${client.prices[item.sku]:.2f}")
 
-    # 3. A human approves. Now — and only now — the write goes through.
+    # 3. A human approves. The first attempt times out, which does not spend the approval.
     queue.approve(approval.id)
     print(f"\n  human → approves #{approval.id}")
+    try:
+        queue.execute(approval.id, lambda: _times_out(client.name, item.sku))
+    except TransientError as exc:
+        print(f"    ✗ {exc} — #{approval.id} is still {queue.get(approval.id).status.value}")
+
+    # 4. Before the retry, the agent's price moves. The approval does not move with it.
+    retry_price = round(item.price_usd * 0.80, 2)
+    print(f"\n  agent → retries #{approval.id} at a new price, ${retry_price:.2f}")
+    try:
+        queue.execute(approval.id, lambda: client.change_price(item.sku, retry_price))
+    except GrantTermsError as exc:
+        approved, attempted = exc.differences["new_price_cents"]
+        print(
+            f"    ✗ refused: #{exc.approval_id} approved {_usd(approved)} for {item.sku},"
+            f" this retry asks {_usd(attempted)} — a new price needs a fresh approval"
+        )
+    print(f"    price unchanged: ${client.prices[item.sku]:.2f}")
+
+    # 5. The retry at the approved price goes through. Now — and only now — it is written.
+    print(f"\n  agent → retries #{approval.id} at the approved ${new_price:.2f}")
     change = queue.execute(approval.id, lambda: client.change_price(item.sku, new_price))
     print(
         f"    ✓ applied: ${change.old_price_usd:.2f} -> ${change.new_price_usd:.2f}"
         f"  (authorized by approval #{change.approval_id})"
     )
 
-    # 4. That approval is spent.
+    # 6. That approval is spent.
     print(f"\n  agent → replays approval #{approval.id}")
     try:
         queue.execute(approval.id, lambda: client.change_price(item.sku, 1.0))
@@ -160,7 +195,10 @@ def main() -> None:
         "  • Everything that succeeded in pass 1 is skipped in pass 2 (no double-posting).\n"
         "  • change_price asserts its own grant, so the refusal in pass 3 does not depend\n"
         "    on the caller behaving — there is no code path to the write without an\n"
-        "    approved approval open."
+        "    approved approval open.\n"
+        "  • The grant carries what the human approved: the listing, the marketplace and\n"
+        "    the price. The retry at a moved price was refused with both prices side by\n"
+        "    side; the approval still covered the price it was approved at."
     )
 
 

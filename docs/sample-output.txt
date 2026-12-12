@@ -69,6 +69,13 @@ PASS 3 — irreversible action, human-gated
     pending: 1 · price still $68.00
 
   human → approves #1
+    ✗ marketplace-alpha: timed out changing the price of SKU-1001 — #1 is still approved
+
+  agent → retries #1 at a new price, $54.40
+    ✗ refused: #1 approved $57.80 for SKU-1001, this retry asks $54.40 — a new price needs a fresh approval
+    price unchanged: $68.00
+
+  agent → retries #1 at the approved $57.80
     ✓ applied: $68.00 -> $57.80  (authorized by approval #1)
 
   agent → replays approval #1
@@ -83,3 +90,6 @@ Notes:
   • change_price asserts its own grant, so the refusal in pass 3 does not depend
     on the caller behaving — there is no code path to the write without an
     approved approval open.
+  • The grant carries what the human approved: the listing, the marketplace and
+    the price. The retry at a moved price was refused with both prices side by
+    side; the approval still covered the price it was approved at.
